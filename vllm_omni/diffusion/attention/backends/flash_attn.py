@@ -3,6 +3,7 @@
 
 import os
 from collections.abc import Callable
+from contextvars import ContextVar
 from functools import cache, partial
 
 import torch
@@ -18,6 +19,7 @@ from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
+_H3_STAGE2_REGION = ContextVar("h3_stage2_region", default=None)
 
 
 @cache
@@ -742,9 +744,11 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if used_q == total_q and used_k == total_k:
             # No padding document: one full-length document.
             return [total_q], [total_k]
-        if cu_q.shape[0] == 3 and used_q >= total_q - used_q and used_k >= total_k - used_k:
-            # [real, pad] packing: the real document must be the longer one
-            # (consistent with the max_seqlen naming).
+        # H3 validates its single document before compacting. The retained
+        # prefix can be shorter than the padding needed for alignment.
+        if cu_q.shape[0] == 3 and (
+            (used_q >= total_q - used_q and used_k >= total_k - used_k) or _H3_STAGE2_REGION.get() is not None
+        ):
             return [used_q, total_q], [used_k, total_k]
         return None
 
@@ -820,8 +824,14 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         # selects the op-internal layout and laser only supports BNSD, so do
         # NOT forward the model's qkv_layout ("BSND" for MiniMax-H3) here.
         layout = "BNSD"
-        key = key[:, :used_k]
-        value = value[:, :used_k]
+        region = _H3_STAGE2_REGION.get()
+        # The replicated text refiner is independent of H3's joint document.
+        regional = region is not None and used_k != region.text_count
+        if regional:
+            query, key, value = region.prepare_attention(query, key, value, used_k)
+        else:
+            key = key[:, :used_k]
+            value = value[:, :used_k]
 
         input_scale_raw = extra.get("laser_input_scale")
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
@@ -840,7 +850,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         def _postprocess(out: torch.Tensor) -> torch.Tensor:
             return out * input_scale if preserve_input_range else out
 
-        return _postprocess(
+        result = _postprocess(
             attention_forward(
                 query,
                 key,
@@ -852,3 +862,4 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 scale=scale,
             )
         )
+        return region.restore_laser_output(result) if regional else result

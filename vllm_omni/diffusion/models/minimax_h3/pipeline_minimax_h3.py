@@ -1918,6 +1918,7 @@ class MiniMaxH3Pipeline(
                     audio_edit=inputs["audio_edit"],
                     on_step=on_step,
                     start_step=start_step,
+                    stage2=reuse_call.stage2 if reuse_call is not None else None,
                 )
 
         final_latents = self._unpack_denoised_rows(
@@ -2471,6 +2472,11 @@ class MiniMaxH3Pipeline(
         )
         if continuation is not None and quality_plan.cache_dit is not None:
             raise OmniClientError("MiniMax H3 continuation requires uncached denoising; set quality=lossless")
+        disable_cachedit = extra.get("h3_stage2_disable_cachedit", False)
+        if type(disable_cachedit) is not bool:
+            raise ValueError("h3_stage2_disable_cachedit must be a boolean")
+        if disable_cachedit:
+            quality_plan = replace(quality_plan, cache_dit=None)
         self._cache_dit_runtime.prepare(quality_plan.cache_dit)
         return {
             "continuation": continuation,
@@ -2539,6 +2545,11 @@ class MiniMaxH3Pipeline(
             if self._inter_request_reuse is not None and context.get("continuation") is None
             else None
         )
+        if "h3_stage2" in (request.sampling_params.extra_args or {}):
+            if reuse_call is None or reuse_call.stage2 is None:
+                raise ValueError("Stage-2 needs a supported T2VA request and enabled H3 semantic cache")
+            if self._cache_dit_runtime.is_enabled:
+                raise ValueError("Stage 2 requires h3_stage2_disable_cachedit=true for A and B")
         videos = []
         audios = []
         for output_seed in _minimax_h3_output_seeds(context["seed"], num_outputs):

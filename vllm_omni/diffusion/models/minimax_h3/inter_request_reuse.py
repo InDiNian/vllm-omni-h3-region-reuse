@@ -19,11 +19,13 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 
+from .stage2.window import Stage2Window, prepare_window
+
 logger = init_logger(__name__)
 
 H3_REUSE_BACKENDS = ("inter_request+cache_dit", "cache_dit+inter_request")
 Latents = tuple[torch.Tensor, torch.Tensor]
-_CONTROL_KEYS = {"h3_reuse_namespace"}
+_CONTROL_KEYS = {"h3_reuse_namespace", "h3_stage2"}
 _CONTEXT_FIELDS = (
     "task",
     "height",
@@ -102,6 +104,8 @@ class H3ReuseCall:
     embedding: torch.Tensor | None = None
     restored: Latents | None = None
     source_request_id: str | None = None
+    masked_edit: bool = False
+    stage2: Stage2Window | None = None
     skipped_steps: int = 0
     steps: list[Latents] = field(default_factory=list)
     step_bytes: int = 0
@@ -109,7 +113,7 @@ class H3ReuseCall:
 
     @property
     def can_store(self) -> bool:
-        return self.key is not None and self.decision in ("miss", "semantic", "fallback")
+        return not self.masked_edit and self.key is not None and self.decision in ("miss", "semantic", "fallback")
 
 
 class MiniMaxH3ReuseCache:
@@ -168,7 +172,7 @@ class MiniMaxH3ReuseCache:
 
     def _lookup(self, call: H3ReuseCall, prompt: str) -> dict[str, Any]:
         entry = self._entries.get(call.key)
-        if entry is not None:
+        if entry is not None and not call.masked_edit:
             return {"kind": "exact", "key": call.key, "step": call.total_steps, "source": entry.request_id}
 
         # A semantic hit always needs at least one step with the target prompt.
@@ -181,7 +185,12 @@ class MiniMaxH3ReuseCache:
         best = None
         best_score = -math.inf
         for key, entry in reversed(self._entries.items()):
-            if entry.compatibility != call.compatibility or not entry.steps or entry.embedding is None:
+            if (
+                key == call.key
+                or entry.compatibility != call.compatibility
+                or not entry.steps
+                or entry.embedding is None
+            ):
                 continue
             score = float(torch.dot(call.embedding, entry.embedding))
             if math.isfinite(score) and score > best_score:
@@ -218,6 +227,7 @@ class MiniMaxH3ReuseCache:
             self._bytes = 0
         call = H3ReuseCall(
             request_id=request.request_id,
+            masked_edit="h3_stage2" in extra,
             total_steps=context["num_steps"],
             video_shape=(1, 24, context["latent_t"], context["latent_h"], context["latent_w"]),
             audio_t=context["audio_t"],
@@ -274,6 +284,9 @@ class MiniMaxH3ReuseCache:
         call.source_request_id = candidate.get("source")
         if call.decision in ("exact", "semantic"):
             self._restore(call, candidate["key"], candidate["step"], device, world)
+        if call.masked_edit:
+            source = self._entries.get(candidate.get("key"))
+            call.stage2 = prepare_window(call, extra["h3_stage2"], source, device, world)
         return call
 
     def _restore(self, call: H3ReuseCall, key: str, step: int, device: torch.device, world: Any | None) -> None:
