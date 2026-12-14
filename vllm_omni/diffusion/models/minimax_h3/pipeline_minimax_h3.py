@@ -2545,7 +2545,10 @@ class MiniMaxH3Pipeline(
             if self._inter_request_reuse is not None and context.get("continuation") is None
             else None
         )
-        if "h3_stage2" in (request.sampling_params.extra_args or {}):
+        extra = request.sampling_params.extra_args or {}
+        if "h3_stage2_auto" in extra and (reuse_call is None or reuse_call.key is None):
+            raise ValueError("automatic masks require a supported T2VA request and an active H3 cache namespace")
+        if "h3_stage2" in extra:
             if reuse_call is None or reuse_call.stage2 is None:
                 raise ValueError("Stage-2 needs a supported T2VA request and enabled H3 semantic cache")
             if self._cache_dit_runtime.is_enabled:
@@ -2600,6 +2603,8 @@ class MiniMaxH3Pipeline(
                 del video
                 self._release_stage_cache()
                 audios.append(audio)
+        if reuse_call is not None and reuse_call.auto_prompt is not None:
+            self._inter_request_reuse.retain_source(reuse_call, videos[0])
         if videos and isinstance(videos[0], bytes):
             video = videos[0] if len(videos) == 1 else videos
             audio = None
