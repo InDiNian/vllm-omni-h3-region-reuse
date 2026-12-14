@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.cache.cachedit import (
     CacheDiTBackend,
+    CacheDiTRequestSpec,
     RequestScopedCacheDiTRuntime,
 )
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -110,6 +111,7 @@ from .denoise_loop import (
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec
+from .inter_request_reuse import H3_REUSE_BACKENDS, H3ReuseCall, MiniMaxH3ReuseCache
 from .latent_mask import (
     MiniMaxH3LatentEdit,
     minimax_h3_audio_edit_masks,
@@ -807,6 +809,8 @@ class MiniMaxH3Pipeline(
         if not math.isclose(audio_shift, spec.audio_shift):
             raise OmniClientError(f"{spec.filename} requires audio_flow_shift={spec.audio_shift:g}")
 
+    owns_inter_request_latent_cache = True
+
     def adopt_cache_dit_backend(self, backend: CacheDiTBackend) -> None:
         """Adopt runner-installed generic Cache-DiT for request transitions."""
 
@@ -1073,6 +1077,13 @@ class MiniMaxH3Pipeline(
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
+        self._inter_request_reuse = (
+            MiniMaxH3ReuseCache(
+                od_config.cache_config, model=od_config.model, revision=getattr(od_config, "revision", None)
+            )
+            if od_config.cache_backend in H3_REUSE_BACKENDS
+            else None
+        )
 
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
@@ -1827,7 +1838,15 @@ class MiniMaxH3Pipeline(
         audio_edit_clean_rows: torch.Tensor | None = None,
         audio_edit_mask_rows: torch.Tensor | None = None,
         audio_edit_restore_mask_rows: torch.Tensor | None = None,
+        reuse_call: H3ReuseCall | None = None,
+        reuse_cache_dit_spec: CacheDiTRequestSpec | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        reuse_cache = self._inter_request_reuse
+        if reuse_call is not None and reuse_call.decision == "exact":
+            assert reuse_cache is not None and reuse_call.restored is not None
+            reuse_cache.finish(reuse_call, reuse_call.restored)
+            return reuse_call.restored
+
         inputs = self._build_denoise_inputs(
             task=task,
             text_embeddings=text_embeddings,
@@ -1863,13 +1882,31 @@ class MiniMaxH3Pipeline(
         )
         branch = inputs["branch"]
         transformer = self._transformer_for_task(task)
+        total_steps = len(inputs["sigmas_video"]) - 1
+        start_step = 0
+        initial_rows = (inputs["video_rows"], inputs["audio_rows"])
+        if reuse_call is not None and reuse_call.restored is not None:
+            start_step = reuse_call.skipped_steps
+            initial_rows = reuse_call.restored
+            if reuse_cache_dit_spec is not None:
+                # Cache-DiT counts calls from zero for this request. Attention
+                # still sees absolute indices and the original schedule.
+                self._cache_dit_runtime.prepare(
+                    replace(reuse_cache_dit_spec, num_inference_steps=total_steps - start_step)
+                )
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
-            with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
+            with self.progress_bar(total=total_steps - start_step) as progress:
+
+                def on_step(step: int, video: torch.Tensor, audio: torch.Tensor) -> None:
+                    progress.update()
+                    if reuse_cache is not None and reuse_call is not None:
+                        reuse_cache.capture_step(reuse_call, step, video, audio)
+
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     model=transformer,
                     positive=branch,
-                    initial_video_rows=inputs["video_rows"],
-                    initial_audio_rows=inputs["audio_rows"],
+                    initial_video_rows=initial_rows[0],
+                    initial_audio_rows=initial_rows[1],
                     keyframe_cond_rows=inputs["cond_anchor"],
                     audio_ref_rows=inputs["audio_anchor"],
                     sigmas_video=inputs["sigmas_video"],
@@ -1879,10 +1916,11 @@ class MiniMaxH3Pipeline(
                     audio_cond_noise_aug_for_inference=(MINIMAX_H3_AUDIO_REF_COND_TIMESTEP),
                     video_edit=inputs["video_edit"],
                     audio_edit=inputs["audio_edit"],
-                    on_step=lambda step, video, audio: progress.update(),
+                    on_step=on_step,
+                    start_step=start_step,
                 )
 
-        return self._unpack_denoised_rows(
+        final_latents = self._unpack_denoised_rows(
             branch,
             video_rows,
             audio_rows,
@@ -1891,6 +1929,9 @@ class MiniMaxH3Pipeline(
             latent_w=latent_w,
             audio_t=audio_t,
         )
+        if reuse_cache is not None and reuse_call is not None:
+            reuse_cache.finish(reuse_call, final_latents)
+        return final_latents
 
     def decode_to_mp4(
         self,
@@ -2433,6 +2474,7 @@ class MiniMaxH3Pipeline(
         self._cache_dit_runtime.prepare(quality_plan.cache_dit)
         return {
             "continuation": continuation,
+            "cache_dit_spec": quality_plan.cache_dit,
             "task": task,
             "height": conditioning.height,
             "width": conditioning.width,
@@ -2492,11 +2534,19 @@ class MiniMaxH3Pipeline(
         )
         denoise_kwargs = self._denoise_kwargs(context)
         num_outputs = context["num_outputs"]
+        reuse_call = (
+            self._inter_request_reuse.begin(request, context, self.device)
+            if self._inter_request_reuse is not None and context.get("continuation") is None
+            else None
+        )
         videos = []
         audios = []
         for output_seed in _minimax_h3_output_seeds(context["seed"], num_outputs):
             output_kwargs = {**denoise_kwargs, "seed": output_seed}
             if context.get("continuation") is None:
+                if reuse_call is not None:
+                    output_kwargs["reuse_call"] = reuse_call
+                    output_kwargs["reuse_cache_dit_spec"] = context["cache_dit_spec"]
                 video_latent, audio_latent = self.diffuse(**output_kwargs)
             else:
                 window_frames, overlap_frames = context["continuation"]

@@ -400,7 +400,14 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
                 )
 
         # Setup cache backend
-        self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
+        cache_backend_name = self.od_config.cache_backend
+        if cache_backend_name in ("inter_request+cache_dit", "cache_dit+inter_request") and getattr(
+            self.pipeline, "owns_inter_request_latent_cache", False
+        ):
+            # H3 keeps cross-request reuse at the paired AV latent boundary.
+            # Install and adopt Cache-DiT through the existing request-scoped path.
+            cache_backend_name = "cache_dit"
+        self.cache_backend = get_cache_backend(cache_backend_name, self.od_config.cache_config)
 
         if self.cache_backend is not None:
             if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:

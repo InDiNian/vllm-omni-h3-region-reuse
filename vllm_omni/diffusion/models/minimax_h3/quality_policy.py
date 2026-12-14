@@ -14,6 +14,8 @@ from vllm_omni.diffusion.cache.cachedit import CacheDiTRequestSpec
 from vllm_omni.diffusion.data import DiffusionCacheConfig
 from vllm_omni.errors import OmniClientError
 
+from .inter_request_reuse import H3_REUSE_BACKENDS
+
 MINIMAX_H3_GENERIC_CACHE_KEY = "minimax_h3.generic"
 MINIMAX_H3_HIGH_CACHE_KEY = "minimax_h3.high"
 MINIMAX_H3_FORCE_REFRESH_STEP_HINT_ARG = "force_refresh_step_hint"
@@ -149,7 +151,7 @@ class MiniMaxH3QualityPolicy:
         if quality == "high":
             base_key = MINIMAX_H3_HIGH_CACHE_KEY
             base_config = _high_quality_cache_config()
-        elif self._configured_backend == "cache_dit" and quality is None:
+        elif self._configured_backend in ("cache_dit", *H3_REUSE_BACKENDS) and quality is None:
             base_key = MINIMAX_H3_GENERIC_CACHE_KEY
             base_config = self._od_config.cache_config
         else:

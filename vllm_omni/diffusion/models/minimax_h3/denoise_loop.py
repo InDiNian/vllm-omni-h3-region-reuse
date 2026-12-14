@@ -332,6 +332,7 @@ def minimax_h3_denoise_loop(
     audio_cond_noise_aug_for_inference: float = MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
     on_step: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
+    start_step: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -342,8 +343,9 @@ def minimax_h3_denoise_loop(
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
-    if len(sigmas_video) < 2:
-        raise ValueError("sigma schedules need at least 2 entries")
+    num_steps = len(sigmas_video) - 1
+    if not 0 <= start_step < num_steps:
+        raise ValueError(f"start_step {start_step} is outside the {num_steps}-step schedule")
     # Keep CUDA/CPU on the reference path: its accuracy CI compares the
     # generated video against the official artifact. The table reuse is an
     # Ascend-specific performance optimization and must not alter that path.
@@ -364,8 +366,7 @@ def minimax_h3_denoise_loop(
     if audio_edit is not None:
         audio_edit = audio_edit.to(device=device, dtype=torch.float32)
 
-    num_steps = len(sigmas_video) - 1
-    for step in range(num_steps):
+    for step in range(start_step, num_steps):
         step_cm = step_profiler(step) if step_profiler is not None else nullcontext()
         with step_cm:
             s_v, s_v_next = sigmas_video[step], sigmas_video[step + 1]
