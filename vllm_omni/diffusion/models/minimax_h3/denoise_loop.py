@@ -28,6 +28,7 @@ from .scheduling_minimax_h3_euler_ancestral import (
     minimax_h3_euler_eta0_step,
     minimax_h3_rf_v_to_x0,
 )
+from .stage2.window import Stage2Window
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
 # ref2va audio reference anchor timestep
@@ -333,6 +334,7 @@ def minimax_h3_denoise_loop(
     on_step: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     start_step: int = 0,
+    stage2: Stage2Window | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -365,6 +367,14 @@ def minimax_h3_denoise_loop(
         video_edit = video_edit.to(device=device, dtype=torch.float32)
     if audio_edit is not None:
         audio_edit = audio_edit.to(device=device, dtype=torch.float32)
+
+    region_forward = None
+    if stage2 is not None:
+        if stage2.k1 != start_step or stage2.end >= num_steps:
+            raise ValueError("Stage-2 window must start at the restored interval and leave a final full interval")
+        from .stage2.model_region import RegionForward
+
+        region_forward = RegionForward(stage2.visible, positive, model)
 
     for step in range(start_step, num_steps):
         step_cm = step_profiler(step) if step_profiler is not None else nullcontext()
@@ -407,8 +417,12 @@ def minimax_h3_denoise_loop(
                 video_target_timesteps=video_target_timesteps,
                 audio_target_timesteps=audio_target_timesteps,
             )
+            in_window = stage2 is not None and stage2.active(step)
             with torch.inference_mode():
-                v_video, v_audio = model(**fk)
+                if in_window and region_forward is not None:
+                    v_video, v_audio = region_forward(fk)
+                else:
+                    v_video, v_audio = model(**fk)
             mv_video_t = v_video.float()[update]
             mv_audio_t = v_audio.float()[audio_update]
 
@@ -449,6 +463,9 @@ def minimax_h3_denoise_loop(
             audio_rows[audio_update] = new_audio if positive.locked_audio_rows is None else positive.locked_audio_rows
             if audio_anchor is not None:
                 audio_rows[~audio_update] = audio_anchor  # per-step audio ref reset
+            if in_window:
+                # Euler has advanced B to the same interval as the cached rows of A.
+                video_rows = stage2.merge(step, video_rows)
             if on_step is not None:
                 on_step(step, video_rows, audio_rows)
 

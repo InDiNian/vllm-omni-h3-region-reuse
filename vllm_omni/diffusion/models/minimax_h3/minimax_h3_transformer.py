@@ -208,6 +208,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "refiner_packed_seq_params",
         "video_token_layout",
         "rope_table",
+        "h3_stage2_output_layout",
     }
 )
 
@@ -1639,7 +1640,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 video_layout=video_layout,
                 vsa_prefix_segments=vsa_prefix_segments,
             )
-        if local_len == seq_len:
+        output_layout = kwargs.get("h3_stage2_output_layout")
+        if output_layout is not None:
+            region, full_inverse = output_layout
+            video_logits, audio_logits = region.project_full_head(hidden, t_emb, full_inverse)
+        elif local_len == seq_len:
             hidden = self.sp_gather(hidden)
             video_logits, audio_logits = self.final_layer(
                 hidden,

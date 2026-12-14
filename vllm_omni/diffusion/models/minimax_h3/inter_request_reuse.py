@@ -19,11 +19,14 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 
+from .stage2.preprocessing import AutoMask
+from .stage2.window import Stage2Window, prepare_window
+
 logger = init_logger(__name__)
 
 H3_REUSE_BACKENDS = ("inter_request+cache_dit", "cache_dit+inter_request")
 Latents = tuple[torch.Tensor, torch.Tensor]
-_CONTROL_KEYS = {"h3_reuse_namespace"}
+_CONTROL_KEYS = {"h3_reuse_namespace", "h3_stage2", "h3_stage2_auto"}
 _CONTEXT_FIELDS = (
     "task",
     "height",
@@ -87,6 +90,7 @@ class _Entry:
     final: Latents
     steps: list[Latents]
     nbytes: int
+    visual: tuple[str, bytes] | None = None
 
 
 @dataclass
@@ -102,6 +106,9 @@ class H3ReuseCall:
     embedding: torch.Tensor | None = None
     restored: Latents | None = None
     source_request_id: str | None = None
+    auto_prompt: str | None = None
+    masked_edit: bool = False
+    stage2: Stage2Window | None = None
     skipped_steps: int = 0
     steps: list[Latents] = field(default_factory=list)
     step_bytes: int = 0
@@ -109,7 +116,7 @@ class H3ReuseCall:
 
     @property
     def can_store(self) -> bool:
-        return self.key is not None and self.decision in ("miss", "semantic", "fallback")
+        return not self.masked_edit and self.key is not None and self.decision in ("miss", "semantic", "fallback")
 
 
 class MiniMaxH3ReuseCache:
@@ -168,7 +175,7 @@ class MiniMaxH3ReuseCache:
 
     def _lookup(self, call: H3ReuseCall, prompt: str) -> dict[str, Any]:
         entry = self._entries.get(call.key)
-        if entry is not None:
+        if entry is not None and not call.masked_edit and (call.auto_prompt is None or entry.visual is not None):
             return {"kind": "exact", "key": call.key, "step": call.total_steps, "source": entry.request_id}
 
         # A semantic hit always needs at least one step with the target prompt.
@@ -181,7 +188,14 @@ class MiniMaxH3ReuseCache:
         best = None
         best_score = -math.inf
         for key, entry in reversed(self._entries.items()):
-            if entry.compatibility != call.compatibility or not entry.steps or entry.embedding is None:
+            if (
+                key == call.key
+                or entry.compatibility != call.compatibility
+                or not entry.steps
+                or entry.embedding is None
+            ):
+                continue
+            if call.auto_prompt is not None and entry.visual is None:
                 continue
             score = float(torch.dot(call.embedding, entry.embedding))
             if math.isfinite(score) and score > best_score:
@@ -212,12 +226,14 @@ class MiniMaxH3ReuseCache:
         namespace = extra.get("h3_reuse_namespace")
         if not isinstance(namespace, str) or not namespace or request.is_dummy_run():
             return None
+        auto = AutoMask.from_request(extra)
         if self._namespace != namespace:
             self._namespace = namespace
             self._entries.clear()
             self._bytes = 0
         call = H3ReuseCall(
             request_id=request.request_id,
+            masked_edit="h3_stage2" in extra,
             total_steps=context["num_steps"],
             video_shape=(1, 24, context["latent_t"], context["latent_h"], context["latent_w"]),
             audio_t=context["audio_t"],
@@ -259,6 +275,9 @@ class MiniMaxH3ReuseCache:
             call.reason = "unserializable_request"
             return call
 
+        if auto is not None:
+            call.auto_prompt = prompt
+
         candidate = None
         if self._is_primary:
             try:
@@ -274,7 +293,38 @@ class MiniMaxH3ReuseCache:
         call.source_request_id = candidate.get("source")
         if call.decision in ("exact", "semantic"):
             self._restore(call, candidate["key"], candidate["step"], device, world)
+        if call.masked_edit:
+            source = self._entries.get(candidate.get("key"))
+            call.stage2 = prepare_window(call, extra["h3_stage2"], source, device, world)
+        elif auto is not None and call.decision == "semantic":
+            # A regional edit must not replace a normal full-trajectory entry for B.
+            call.masked_edit = True
+            source = self._entries.get(candidate["key"])
+            masks = auto.generate(call, source, prompt, world)
+            options = {"source_request_id": call.source_request_id, "window": auto.steps}
+            call.stage2 = prepare_window(call, options, source, device, world, masks=masks)
         return call
+
+    def retain_source(self, call: H3ReuseCall, mp4: bytes) -> None:
+        """Keep the encoded video with its trajectory. Only the source owner retains the bytes."""
+        if call.auto_prompt is None or not call.can_store or call.skipped_steps:
+            return
+        world = _world()
+        entry = self._entries.get(call.key)
+        ready = entry is not None and entry.request_id == call.request_id and bool(entry.steps)
+        if not _all_ready(ready, world):
+            return
+        size = len(mp4) if self._is_primary and isinstance(mp4, bytes) else 0
+        if world is not None:
+            size = world.broadcast_object(size)
+        # Charge the same budget on every rank to keep future evictions consistent.
+        if not size or not _all_ready(self._bytes + size <= self._max_bytes, world):
+            logger.warning("H3 cannot retain the source video for automatic masks")
+            return
+        if self._is_primary:
+            entry.visual = (call.auto_prompt, mp4)
+        entry.nbytes += size
+        self._bytes += size
 
     def _restore(self, call: H3ReuseCall, key: str, step: int, device: torch.device, world: Any | None) -> None:
         entry = self._entries.get(key)
