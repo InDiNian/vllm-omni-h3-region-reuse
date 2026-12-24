@@ -1549,5 +1549,11 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
             self.cache_backend,
             type(self.cache_backend).__name__ if self.cache_backend else None,
         )
-        if self.cache_backend is not None and self.cache_backend.is_enabled():
-            self.cache_backend.shutdown()
+        try:
+            if self.cache_backend is not None and self.cache_backend.is_enabled():
+                self.cache_backend.shutdown()
+        finally:
+            # Model-owned caches also exist when the generic backend is disabled.
+            close_cache = getattr(getattr(self, "pipeline", None), "close_inter_request_cache", None)
+            if callable(close_cache):
+                close_cache()

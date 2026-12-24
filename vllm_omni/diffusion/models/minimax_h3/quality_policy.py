@@ -14,7 +14,7 @@ from vllm_omni.diffusion.cache.cachedit import CacheDiTRequestSpec
 from vllm_omni.diffusion.data import DiffusionCacheConfig
 from vllm_omni.errors import OmniClientError
 
-from .inter_request_reuse import H3_REUSE_BACKENDS
+from .reuse_common import H3_REUSE_BACKENDS
 
 MINIMAX_H3_GENERIC_CACHE_KEY = "minimax_h3.generic"
 MINIMAX_H3_HIGH_CACHE_KEY = "minimax_h3.high"
