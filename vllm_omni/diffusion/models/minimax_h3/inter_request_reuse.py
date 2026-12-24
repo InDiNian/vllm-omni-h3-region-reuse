@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -17,45 +15,10 @@ import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+from .reuse_common import CONDITION_FIELDS, Latents, all_ready, build_reuse_keys, reuse_world
+from .reuse_common import H3_REUSE_BACKENDS as H3_REUSE_BACKENDS
 
 logger = init_logger(__name__)
-
-H3_REUSE_BACKENDS = ("inter_request+cache_dit", "cache_dit+inter_request")
-Latents = tuple[torch.Tensor, torch.Tensor]
-_CONTROL_KEYS = {"h3_reuse_namespace"}
-_CONTEXT_FIELDS = (
-    "task",
-    "height",
-    "width",
-    "num_frames",
-    "latent_t",
-    "latent_h",
-    "latent_w",
-    "audio_t",
-    "seed",
-    "num_steps",
-    "video_shift",
-    "audio_shift",
-    "base_schedule",
-    "pad_seq_len",
-    "preencode_mp4",
-    "preencode_batch_frames",
-    "video_codec_options",
-)
-_CONDITION_FIELDS = (
-    "visual_condition",
-    "audio_condition",
-    "ref_blocks",
-    "locked_audio_rows",
-    "video_edit_clean_rows",
-    "audio_edit_clean_rows",
-    "continuation",
-)
-
-
-def _digest(data: Any) -> str:
-    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def _bytes(pair: Latents) -> int:
@@ -65,18 +28,6 @@ def _bytes(pair: Latents) -> int:
 def _cpu_copy(pair: Latents) -> Latents:
     video, audio = pair
     return video.detach().to("cpu", copy=True), audio.detach().to("cpu", copy=True)
-
-
-def _world() -> Any | None:
-    return get_world_group() if dist.is_initialized() and dist.get_world_size() > 1 else None
-
-
-def _all_ready(local_ready: bool, world: Any | None) -> bool:
-    if world is None:
-        return local_ready
-    flag = torch.tensor(int(local_ready), dtype=torch.int32, device="cpu")
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=world.cpu_group)
-    return bool(flag.item())
 
 
 @dataclass
@@ -225,11 +176,11 @@ class MiniMaxH3ReuseCache:
         raw = request.prompts[0]
         raw_fields = raw if isinstance(raw, Mapping) else {}
         prompt = raw if isinstance(raw, str) else raw_fields.get("prompt")
-        world = _world()
+        world = reuse_world()
         unsupported = (
             context["task"] != "t2va"
             or context["num_outputs"] != 1
-            or any(context[name] is not None for name in _CONDITION_FIELDS)
+            or any(context[name] is not None for name in CONDITION_FIELDS)
             or bool(raw_fields.get("multi_modal_data"))
             or getattr(sampling, "lora_request", None) is not None
             or getattr(sampling, "quality", None) is not None
@@ -237,25 +188,15 @@ class MiniMaxH3ReuseCache:
             or not isinstance(prompt, str)
             or not prompt
         )
-        if not _all_ready(not unsupported, world):
+        if not all_ready(not unsupported, world):
             call.reason = "unsupported_request"
             return call
 
         try:
-            call.compatibility = _digest(
-                {
-                    "model": self._model,
-                    "denoise": {name: context[name] for name in _CONTEXT_FIELDS},
-                    "fps": getattr(sampling, "fps", None),
-                    "frame_rate": getattr(sampling, "frame_rate", None),
-                    "negative_prompt": raw_fields.get("negative_prompt", getattr(sampling, "negative_prompt", None)),
-                    "extra": {name: value for name, value in extra.items() if name not in _CONTROL_KEYS},
-                }
-            )
-            call.key = _digest((call.compatibility, prompt))
+            call.compatibility, call.key = build_reuse_keys(self._model, sampling, context, raw_fields, prompt)
         except (TypeError, ValueError):
             call.key = None
-        if not _all_ready(call.key is not None, world):
+        if not all_ready(call.key is not None, world):
             call.reason = "unserializable_request"
             return call
 
@@ -300,7 +241,7 @@ class MiniMaxH3ReuseCache:
             except (IndexError, MemoryError, RuntimeError, ValueError):
                 logger.warning("MiniMax H3 cache restore failed on one rank", exc_info=True)
 
-        if _all_ready(restored is not None, world):
+        if all_ready(restored is not None, world):
             call.restored = restored
             call.skipped_steps = step
             self._entries.move_to_end(key)

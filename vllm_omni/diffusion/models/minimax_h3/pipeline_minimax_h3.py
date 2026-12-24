@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import math
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
 from itertools import groupby
@@ -111,7 +111,6 @@ from .denoise_loop import (
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec
-from .inter_request_reuse import H3_REUSE_BACKENDS, H3ReuseCall, MiniMaxH3ReuseCache
 from .latent_mask import (
     MiniMaxH3LatentEdit,
     minimax_h3_audio_edit_masks,
@@ -140,6 +139,7 @@ from .packed_tokens import (
     minimax_h3_unpatchify_video_tokens,
 )
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
+from .reuse_common import H3_REUSE_BACKENDS, mindiesd_reuse_enabled
 from .scheduling_minimax_h3_euler_ancestral import (
     minimax_h3_euler_eta0_step,
     minimax_h3_rf_v_to_x0,
@@ -151,10 +151,13 @@ from .time_request import (
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, _VideoVAEPartProxy
 
 if TYPE_CHECKING:
+    from mindiesd.cache_agent.inter_request import RequestContext
     from PIL import Image
 
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
+
+    from .inter_request_reuse import H3ReuseCall
 
 logger = init_logger(__name__)
 
@@ -1077,22 +1080,35 @@ class MiniMaxH3Pipeline(
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
-        self._inter_request_reuse = (
-            MiniMaxH3ReuseCache(
+        self._mindie_reuse = None
+        self._inter_request_reuse = None
+        if mindiesd_reuse_enabled(od_config):
+            from .mindiesd_reuse_adapter import H3MindIE
+
+            self._mindie_reuse = H3MindIE(od_config)
+        elif od_config.cache_backend in H3_REUSE_BACKENDS:
+            from .inter_request_reuse import MiniMaxH3ReuseCache
+
+            self._inter_request_reuse = MiniMaxH3ReuseCache(
                 od_config.cache_config, model=od_config.model, revision=getattr(od_config, "revision", None)
             )
-            if od_config.cache_backend in H3_REUSE_BACKENDS
-            else None
-        )
 
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
 
+    def close_inter_request_cache(self) -> None:
+        if self._mindie_reuse is not None:
+            self._mindie_reuse.close()
+            self._mindie_reuse = None
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
+        if self._mindie_reuse is not None:
+            self._mindie_reuse.clear()
+
         def source_prefix(item: tuple[str, torch.Tensor]) -> str:
             name, _ = item
             prefix = name.partition(".")[0] + "."
@@ -1804,6 +1820,26 @@ class MiniMaxH3Pipeline(
         )
         return video_latent, audio_latent
 
+    def _prepare_cache_for_denoising(
+        self,
+        *,
+        total_steps: int,
+        start_step: int,
+        region_steps: int,
+        cache_dit_spec: CacheDiTRequestSpec | None,
+    ) -> None:
+        """Coordinate single-request caches after the actual resume step is known.
+
+        The quality policy already prepared the full request. Only the existing
+        H3 reuse path supports Cache-DiT. Future combinations must account for
+        the regional window before refreshing a backend for full-frame steps.
+        """
+        if region_steps:
+            logger.warning_once("H3 regional reuse is not supported yet. Continuing with full-frame denoising.")
+        if cache_dit_spec is not None and start_step:
+            # Cache-DiT uses relative call counts. H3 keeps absolute schedule indices.
+            self._cache_dit_runtime.prepare(replace(cache_dit_spec, num_inference_steps=total_steps - start_step))
+
     def diffuse(
         self,
         *,
@@ -1840,7 +1876,11 @@ class MiniMaxH3Pipeline(
         audio_edit_restore_mask_rows: torch.Tensor | None = None,
         reuse_call: H3ReuseCall | None = None,
         reuse_cache_dit_spec: CacheDiTRequestSpec | None = None,
+        mindie_run: RequestContext | None = None,
+        mindie_on_step: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if mindie_run is not None and (reuse_call is not None or reuse_cache_dit_spec is not None):
+            raise ValueError("MindIE-SD reuse cannot be combined with another H3 cache yet")
         reuse_cache = self._inter_request_reuse
         if reuse_call is not None and reuse_call.decision == "exact":
             assert reuse_cache is not None and reuse_call.restored is not None
@@ -1885,21 +1925,29 @@ class MiniMaxH3Pipeline(
         total_steps = len(inputs["sigmas_video"]) - 1
         start_step = 0
         initial_rows = (inputs["video_rows"], inputs["audio_rows"])
-        if reuse_call is not None and reuse_call.restored is not None:
+        if mindie_run is not None and mindie_run.restored is not None:
+            start_step = mindie_run.start_step
+            rows = mindie_run.restored.tensors
+            initial_rows = (rows["video"], rows["audio"])
+        elif reuse_call is not None and reuse_call.restored is not None:
             start_step = reuse_call.skipped_steps
             initial_rows = reuse_call.restored
-            if reuse_cache_dit_spec is not None:
-                # Cache-DiT counts calls from zero for this request. Attention
-                # still sees absolute indices and the original schedule.
-                self._cache_dit_runtime.prepare(
-                    replace(reuse_cache_dit_spec, num_inference_steps=total_steps - start_step)
-                )
+        self._prepare_cache_for_denoising(
+            total_steps=total_steps,
+            start_step=start_step,
+            region_steps=mindie_run.decision.region_steps if mindie_run is not None else 0,
+            cache_dit_spec=reuse_cache_dit_spec,
+        )
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
             with self.progress_bar(total=total_steps - start_step) as progress:
 
                 def on_step(step: int, video: torch.Tensor, audio: torch.Tensor) -> None:
                     progress.update()
-                    if reuse_cache is not None and reuse_call is not None:
+                    # This callback only observes updated rows. Future background
+                    # merging must update the loop state before this notification.
+                    if mindie_on_step is not None:
+                        mindie_on_step(step, video, audio)
+                    elif reuse_cache is not None and reuse_call is not None:
                         reuse_cache.capture_step(reuse_call, step, video, audio)
 
                 video_rows, audio_rows = minimax_h3_denoise_loop(
@@ -2546,8 +2594,14 @@ class MiniMaxH3Pipeline(
             if context.get("continuation") is None:
                 if reuse_call is not None:
                     output_kwargs["reuse_call"] = reuse_call
+                if context["cache_dit_spec"] is not None:
                     output_kwargs["reuse_cache_dit_spec"] = context["cache_dit_spec"]
-                video_latent, audio_latent = self.diffuse(**output_kwargs)
+                if self._mindie_reuse is not None:
+                    video_latent, audio_latent = self._mindie_reuse.diffuse(
+                        request, context, self.device, self.diffuse, output_kwargs
+                    )
+                else:
+                    video_latent, audio_latent = self.diffuse(**output_kwargs)
             else:
                 window_frames, overlap_frames = context["continuation"]
                 video_latent, audio_latent = diffuse_continuation(
